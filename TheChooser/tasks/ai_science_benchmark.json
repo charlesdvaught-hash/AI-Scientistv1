@@ -1,0 +1,39 @@
+[
+    {
+        "id": "code_gen_tool",
+        "category": "coding",
+        "name": "Python Tool Generation",
+        "prompt": "Write a Python script that takes a list of experimental results (floats) and calculates the mean, standard deviation, and identifies any outliers using the Z-score method (threshold=3). The script should be self-contained and use only the math library. Return ONLY the code.",
+        "expected_format": "python"
+    },
+    {
+        "id": "latex_abstract",
+        "category": "latex",
+        "name": "LaTeX Abstract Writing",
+        "prompt": "Write a professional LaTeX abstract for a paper titled 'Enhancing Transformer Efficiency via Dynamic Gating'. The abstract should mention that we achieved a 15% reduction in FLOPs with no loss in accuracy on GLUE benchmarks. Return ONLY the LaTeX code within an abstract environment.",
+        "expected_format": "latex"
+    },
+    {
+        "id": "data_analysis_insights",
+        "category": "data-analysis",
+        "name": "Scientific Data Analysis",
+        "prompt": "Given the following experimental observation: 'Model A shows higher accuracy on short sequences but degrades rapidly as sequence length exceeds 512 tokens. Model B has lower overall accuracy but maintains consistent performance up to 2048 tokens.' Propose a hybrid strategy to leverage the strengths of both models. Respond in JSON format with 'strategy_name' and 'description'.",
+        "expected_format": "json",
+        "requires_json": true
+    },
+    {
+        "id": "theory_building",
+        "category": "theory",
+        "name": "Hypothesis Refinement",
+        "prompt": "Initial hypothesis: 'Increasing model depth always improves generalization.' Refine this hypothesis based on the known phenomenon of vanishing gradients and overfitting in deep networks. Provide a more nuanced and scientifically sound hypothesis. Respond in JSON format with 'refined_hypothesis' and 'justification'.",
+        "expected_format": "json",
+        "requires_json": true
+    },
+    {
+        "id": "paper_synthesis",
+        "category": "synthesis",
+        "name": "Scientific Paper Synthesis",
+        "prompt": "Synthesize a 'Methodology' section outline in LaTeX for an experiment testing the effect of different learning rate schedulers on Transformer convergence. Include at least three subsections: 'Experimental Setup', 'Scheduler Implementations', and 'Evaluation Metrics'. Return ONLY the LaTeX code.",
+        "expected_format": "latex"
+    }
+]
