@@ -113,8 +113,8 @@ def run_plotting(folder_name, timeout=600):
 
 
 # PERFORM EXPERIMENTS
-def perform_experiments(idea, folder_name, coders, baseline_results) -> bool:
-    ## RUN EXPERIMENT
+def perform_experiments(idea, folder_name, coders, baseline_results):
+    """Run experiments. Returns (success: bool, stats: dict)."""
     current_iter = 0
     run = 1
 
@@ -136,7 +136,13 @@ def perform_experiments(idea, folder_name, coders, baseline_results) -> bool:
 
     while run < MAX_RUNS + 1:
         if current_iter >= MAX_ITERS:
-            print("Max iterations reached")
+            print(
+                f"\nCEILING HIT: Aider exhausted {MAX_ITERS} fix attempts on run {run} "
+                f"({run - 1}/{MAX_RUNS} runs completed). "
+                f"The coder model cannot produce working code for this idea. "
+                f"Re-run with --force and a stronger --experiment-model.",
+                file=sys.stderr,
+            )
             break
 
         print(f"--- Level 1: Fast-Path Implementation (Run {run}) ---")
@@ -195,9 +201,10 @@ def perform_experiments(idea, folder_name, coders, baseline_results) -> bool:
             run += 1
             current_iter = 0
         current_iter += 1
-    if current_iter >= MAX_ITERS:
-        print("Not all experiments completed.")
-        return False
+    ceiling_hit = current_iter >= MAX_ITERS
+    if ceiling_hit:
+        stats = {"runs_completed": run - 1, "ceiling_hit": True, "iters_at_ceiling": current_iter}
+        return False, stats
 
     current_iter = 0
     next_prompt = """
@@ -215,6 +222,12 @@ We will be running the command `python plot.py` to generate the plots.
         return_code, next_prompt = run_plotting(folder_name)
         current_iter += 1
         if return_code == 0 or current_iter >= MAX_ITERS:
+            if current_iter >= MAX_ITERS and return_code != 0:
+                print(
+                    f"\nCEILING HIT: plotting coder exhausted {MAX_ITERS} attempts. "
+                    f"Plots may be missing or incomplete.",
+                    file=sys.stderr,
+                )
             break
     next_prompt = """
 Please modify `notes.txt` with a description of what each plot shows along with the filename of the figure. Please do so in-depth.
@@ -223,4 +236,5 @@ Somebody else will be using `notes.txt` to write a report on this in the future.
 """
     coders["experiment"].run(next_prompt)
 
-    return True
+    stats = {"runs_completed": run - 1, "ceiling_hit": False, "iters_at_ceiling": 0}
+    return True, stats

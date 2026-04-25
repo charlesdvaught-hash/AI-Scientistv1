@@ -1,17 +1,14 @@
 import argparse
 import json
-import multiprocessing
-import openai
 import os
 import os.path as osp
 import shutil
 import sys
-import time
-import torch
+from datetime import datetime
+
 from aider.coders import Coder
 from aider.io import InputOutput
 from aider.models import Model
-from datetime import datetime
 
 from ai_scientist.generate_ideas import generate_ideas, check_idea_novelty
 from ai_scientist.llm import create_client, AVAILABLE_LLMS
@@ -20,489 +17,548 @@ from ai_scientist.perform_review import perform_review, load_paper, perform_impr
 from ai_scientist.perform_writeup import perform_writeup, generate_latex
 
 NUM_REFLECTIONS = 3
+PHASES = ["ideate", "novelty", "experiment", "writeup", "review"]
+STATE_FILE = "run_state.json"
 
 
 def print_time():
     print(datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
 
 
+# ── State ────────────────────────────────────────────────────────────────────
+
+def load_state(run_dir):
+    path = osp.join(run_dir, STATE_FILE)
+    if osp.exists(path):
+        with open(path) as f:
+            return json.load(f)
+    return {"phases_completed": []}
+
+
+def save_state(run_dir, state):
+    os.makedirs(run_dir, exist_ok=True)
+    with open(osp.join(run_dir, STATE_FILE), "w") as f:
+        json.dump(state, f, indent=2)
+
+
+def _phase_key(phase, idea_idx=None):
+    return phase if idea_idx is None else f"{phase}:{idea_idx}"
+
+
+def is_phase_done(state, phase, idea_idx=None):
+    return _phase_key(phase, idea_idx) in state.get("phases_completed", [])
+
+
+def mark_phase_done(state, phase, model, idea_idx=None):
+    key = _phase_key(phase, idea_idx)
+    if key not in state["phases_completed"]:
+        state["phases_completed"].append(key)
+    state.setdefault("phase_meta", {})[key] = {
+        "timestamp": datetime.now().isoformat(),
+        "model": model,
+        "endpoint": os.environ.get("OPENAI_BASE_URL", ""),
+    }
+
+
+# ── Paths ────────────────────────────────────────────────────────────────────
+
+def ideas_path(run_dir):
+    return osp.join(run_dir, "ideas.json")
+
+
+def idea_folder(run_dir, idea_idx, idea):
+    return osp.join(run_dir, f"{idea_idx:03d}_{idea['Name']}")
+
+
+def phase_log_path(run_dir, phase):
+    n = PHASES.index(phase) + 1
+    return osp.join(run_dir, "logs", f"phase_{n}_{phase}.log")
+
+
+# ── Logging ──────────────────────────────────────────────────────────────────
+
+def open_phase_log(run_dir, phase):
+    path = phase_log_path(run_dir, phase)
+    os.makedirs(osp.dirname(path), exist_ok=True)
+    return open(path, "a")
+
+
+def log_phase_header(log, phase, model, idea_idx=None):
+    log.write(f"\n{'='*60}\n")
+    log.write(f"phase:    {phase}\n")
+    if idea_idx is not None:
+        log.write(f"idea_idx: {idea_idx}\n")
+    log.write(f"model:    {model}\n")
+    log.write(f"endpoint: {os.environ.get('OPENAI_BASE_URL', '')}\n")
+    log.write(f"start:    {datetime.now().isoformat()}\n")
+    log.write(f"{'='*60}\n")
+    log.flush()
+
+
+def log_phase_footer(log, artifacts):
+    log.write(f"end:      {datetime.now().isoformat()}\n")
+    for a in artifacts:
+        log.write(f"artifact: {a}\n")
+    log.flush()
+
+
+# ── Guards ───────────────────────────────────────────────────────────────────
+
+def require_file(path, description):
+    if not osp.exists(path):
+        print(f"ERROR: {description} not found at: {path}", file=sys.stderr)
+        sys.exit(1)
+
+
+def check_latex_dependencies():
+    import shutil as _sh
+    for dep in ["pdflatex", "chktex"]:
+        if _sh.which(dep) is None:
+            print(f"ERROR: required LaTeX dependency not found: {dep}", file=sys.stderr)
+            return False
+    return True
+
+
+# ── Aider coder factory ──────────────────────────────────────────────────────
+
+def make_coder(model_name, fnames, io):
+    base_url = os.environ.get("OPENAI_BASE_URL", "")
+
+    if model_name == "deepseek-coder-v2-0724":
+        m = Model("deepseek/deepseek-coder")
+    elif model_name == "deepseek-reasoner":
+        m = Model("deepseek/deepseek-reasoner")
+    elif model_name == "llama3.1-405b":
+        m = Model("openrouter/meta-llama/llama-3.1-405b-instruct")
+    elif model_name.startswith("ollama/"):
+        bare = model_name.split("/", 1)[-1]
+        if not base_url:
+            print(
+                f"ERROR: OPENAI_BASE_URL is not set but model '{model_name}' requires a local endpoint. "
+                f"Aider would silently fall back to localhost:11434, which fails in a container. "
+                f"Pass -e OPENAI_BASE_URL=http://ollama:11434/v1 to docker run.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        # openai/ prefix routes Aider through OPENAI_BASE_URL instead of its
+        # built-in ollama integration (which hardcodes localhost:11434).
+        m = Model(f"openai/{bare}")
+    else:
+        m = Model(model_name)
+
+    print(f"  Aider coder: model={model_name}  base_url={base_url or '(provider default)'}")
+    return Coder.create(
+        main_model=m,
+        fnames=fnames,
+        io=io,
+        stream=False,
+        use_git=False,
+        edit_format="diff",
+    )
+
+
+# ── CLI ──────────────────────────────────────────────────────────────────────
+
 def parse_arguments():
-    parser = argparse.ArgumentParser(description="Run AI scientist experiments")
+    parser = argparse.ArgumentParser(description="Run AI Scientist — one phase per invocation")
     parser.add_argument(
-        "--skip-idea-generation",
-        action="store_true",
-        help="Skip idea generation and load existing ideas",
+        "--phase",
+        type=str,
+        choices=PHASES,
+        required=True,
+        help="Phase to execute: ideate | novelty | experiment | writeup | review",
     )
     parser.add_argument(
-        "--skip-novelty-check",
-        action="store_true",
-        help="Skip novelty check and use existing ideas",
+        "--run-dir",
+        type=str,
+        required=True,
+        help="Run directory — single source of truth. Bind-mount this as a Docker volume.",
     )
-    # add type of experiment (nanoGPT, Boston, etc.)
+    parser.add_argument(
+        "--idea-idx",
+        type=int,
+        default=None,
+        help="Index of idea to process (required for experiment, writeup, review).",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-run phase even if already marked complete in run_state.json.",
+    )
     parser.add_argument(
         "--experiment",
         type=str,
         default="nanoGPT",
-        help="Experiment to run AI Scientist on.",
+        help="Template name under templates/ (e.g. nanoGPT, 2d_diffusion).",
     )
     parser.add_argument(
         "--model",
         type=str,
         default="claude-3-5-sonnet-20240620",
         choices=AVAILABLE_LLMS,
-        help="Model to use for AI Scientist (default for all phases).",
+        help="Default model for all phases.",
     )
-    parser.add_argument(
-        "--idea-model",
-        type=str,
-        default=None,
-        choices=AVAILABLE_LLMS,
-        help="Model to use for idea generation.",
-    )
-    parser.add_argument(
-        "--experiment-model",
-        type=str,
-        default=None,
-        choices=AVAILABLE_LLMS,
-        help="Model to use for experiments.",
-    )
-    parser.add_argument(
-        "--fast-model",
-        type=str,
-        default=None,
-        choices=AVAILABLE_LLMS,
-        help="Fast model for Level 1 implementation.",
-    )
-    parser.add_argument(
-        "--fix-model",
-        type=str,
-        default=None,
-        choices=AVAILABLE_LLMS,
-        help="Model for Level 2 linear fixes.",
-    )
-    parser.add_argument(
-        "--architect-model",
-        type=str,
-        default=None,
-        choices=AVAILABLE_LLMS,
-        help="Architect model for Level 4 foundation checks.",
-    )
-    parser.add_argument(
-        "--writeup-model",
-        type=str,
-        default=None,
-        choices=AVAILABLE_LLMS,
-        help="Model to use for writeup.",
-    )
+    parser.add_argument("--idea-model",      type=str, default=None, choices=AVAILABLE_LLMS)
+    parser.add_argument("--experiment-model",type=str, default=None, choices=AVAILABLE_LLMS)
+    parser.add_argument("--fast-model",      type=str, default=None, choices=AVAILABLE_LLMS)
+    parser.add_argument("--fix-model",       type=str, default=None, choices=AVAILABLE_LLMS)
+    parser.add_argument("--architect-model", type=str, default=None, choices=AVAILABLE_LLMS)
+    parser.add_argument("--writeup-model",   type=str, default=None, choices=AVAILABLE_LLMS)
     parser.add_argument(
         "--review-model",
         type=str,
         default="gpt-4o-2024-05-13",
         choices=AVAILABLE_LLMS,
-        help="Model to use for review.",
     )
-    parser.add_argument(
-        "--writeup",
-        type=str,
-        default="latex",
-        choices=["latex"],
-        help="What format to use for writeup",
-    )
-    parser.add_argument(
-        "--parallel",
-        type=int,
-        default=0,
-        help="Number of parallel processes to run. 0 for sequential execution.",
-    )
-    parser.add_argument(
-        "--improvement",
-        action="store_true",
-        help="Improve based on reviews.",
-    )
-    parser.add_argument(
-        "--gpus",
-        type=str,
-        default=None,
-        help="Comma-separated list of GPU IDs to use (e.g., '0,1,2'). If not specified, all available GPUs will be used.",
-    )
-    parser.add_argument(
-        "--num-ideas",
-        type=int,
-        default=50,
-        help="Number of ideas to generate",
-    )
+    parser.add_argument("--writeup",  type=str, default="latex", choices=["latex"])
+    parser.add_argument("--improvement", action="store_true", help="Run improvement loop after review.")
+    parser.add_argument("--num-ideas", type=int, default=50)
     parser.add_argument(
         "--engine",
         type=str,
         default="semanticscholar",
-        choices=["semanticscholar", "openalex"],
-        help="Scholar engine to use.",
+        choices=["semanticscholar", "openalex", "arxiv"],
+    )
+    parser.add_argument(
+        "--skip-idea-generation",
+        action="store_true",
+        help="Load existing ideas.json instead of calling the LLM.",
     )
     return parser.parse_args()
 
 
-def get_available_gpus(gpu_ids=None):
-    if gpu_ids is not None:
-        return [int(gpu_id) for gpu_id in gpu_ids.split(",")]
-    return list(range(torch.cuda.device_count()))
-
-
-def check_latex_dependencies():
-    """
-    Check if required LaTeX dependencies are installed on the system.
-    Returns True if all dependencies are found, False otherwise.
-    """
-    import shutil
-    import sys
-
-    required_dependencies = ['pdflatex', 'chktex']
-    missing_deps = []
-
-    for dep in required_dependencies:
-        if shutil.which(dep) is None:
-            missing_deps.append(dep)
-    
-    if missing_deps:
-        print("Error: Required LaTeX dependencies not found:", file=sys.stderr)
-        return False
-    
-    return True
-    
-def worker(
-        queue,
-        base_dir,
-        results_dir,
-        models,
-        writeup,
-        improvement,
-        gpu_id,
-        engine,
-):
-    os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
-    print(f"Worker {gpu_id} started.")
-    while True:
-        idea = queue.get()
-        if idea is None:
-            break
-        success = do_idea(
-            base_dir,
-            results_dir,
-            idea,
-            models,
-            writeup,
-            improvement,
-            log_file=True,
-            engine=engine,
-        )
-        print(f"Completed idea: {idea['Name']}, Success: {success}")
-    print(f"Worker {gpu_id} finished.")
-
-
-def do_idea(
-        base_dir,
-        results_dir,
-        idea,
-        models,
-        writeup,
-        improvement,
-        log_file=False,
-        engine="semanticscholar",
-):
-    ## CREATE PROJECT FOLDER
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    idea_name = f"{timestamp}_{idea['Name']}"
-    folder_name = osp.join(results_dir, idea_name)
-    assert not osp.exists(folder_name), f"Folder {folder_name} already exists."
-    destination_dir = folder_name
-    shutil.copytree(base_dir, destination_dir, dirs_exist_ok=True)
-    with open(osp.join(base_dir, "run_0", "final_info.json"), "r") as f:
-        baseline_results = json.load(f)
-    # Check if baseline_results is a dictionary before extracting means
-    if isinstance(baseline_results, dict):
-        baseline_results = {k: v["means"] for k, v in baseline_results.items()}
-    exp_file = osp.join(folder_name, "experiment.py")
-    vis_file = osp.join(folder_name, "plot.py")
-    notes = osp.join(folder_name, "notes.txt")
-    with open(notes, "w") as f:
-        f.write(f"# Title: {idea['Title']}\n")
-        f.write(f"# Experiment description: {idea['Experiment']}\n")
-        f.write(f"## Run 0: Baseline\n")
-        f.write(f"Results: {baseline_results}\n")
-        f.write(f"Description: Baseline results.\n")
-    if log_file:
-        original_stdout = sys.stdout
-        original_stderr = sys.stderr
-        log_path = osp.join(folder_name, "log.txt")
-        log = open(log_path, "a")
-        sys.stdout = log
-        sys.stderr = log
-    # Create clients inside the process
-    clients = {
-        "idea": create_client(models["idea"]),
-        "experiment": create_client(models["experiment"]),
-        "writeup": create_client(models["writeup"]),
-        "review": create_client(models["review"]),
-        "fast": create_client(models["fast"]),
-        "fix": create_client(models["fix"]),
-        "architect": create_client(models["architect"]),
-    }
-    try:
-        print_time()
-        print(f"*Starting idea: {idea_name}*")
-        ## PERFORM EXPERIMENTS
-        fnames = [exp_file, vis_file, notes]
-        io = InputOutput(
-            yes=True, chat_history_file=f"{folder_name}/{idea_name}_aider.txt"
-        )
-
-        def create_coder(model_name):
-            if model_name == "deepseek-coder-v2-0724":
-                m = Model("deepseek/deepseek-coder")
-            elif model_name == "deepseek-reasoner":
-                m = Model("deepseek/deepseek-reasoner")
-            elif model_name == "llama3.1-405b":
-                m = Model("openrouter/meta-llama/llama-3.1-405b-instruct")
-            else:
-                m = Model(model_name)
-            return Coder.create(
-                main_model=m,
-                fnames=fnames,
-                io=io,
-                stream=False,
-                use_git=False,
-                edit_format="diff",
-            )
-
-        coders = {
-            "experiment": create_coder(models["experiment"]),
-            "fast": create_coder(models["fast"]),
-            "fix": create_coder(models["fix"]),
-            "architect": create_coder(models["architect"]),
-        }
-
-        print_time()
-        print(f"*Starting Experiments*")
-        try:
-            success = perform_experiments(idea, folder_name, coders, baseline_results)
-        except Exception as e:
-            print(f"Error during experiments: {e}")
-            print(f"Experiments failed for idea {idea_name}")
-            return False
-
-        if not success:
-            print(f"Experiments failed for idea {idea_name}")
-            return False
-
-        print_time()
-        print(f"*Starting Writeup*")
-        ## PERFORM WRITEUP
-        if writeup == "latex":
-            writeup_file = osp.join(folder_name, "latex", "template.tex")
-            fnames = [exp_file, writeup_file, notes]
-            writeup_model = models["writeup"]
-            if writeup_model == "deepseek-coder-v2-0724":
-                main_model = Model("deepseek/deepseek-coder")
-            elif writeup_model == "deepseek-reasoner":
-                main_model = Model("deepseek/deepseek-reasoner")
-            elif writeup_model == "llama3.1-405b":
-                main_model = Model("openrouter/meta-llama/llama-3.1-405b-instruct")
-            else:
-                main_model = Model(writeup_model)
-            coder = Coder.create(
-                main_model=main_model,
-                fnames=fnames,
-                io=io,
-                stream=False,
-                use_git=False,
-                edit_format="diff",
-            )
-            try:
-                writeup_client, writeup_client_model = clients["writeup"]
-                perform_writeup(idea, folder_name, coder, writeup_client, writeup_client_model, engine=engine)
-            except Exception as e:
-                print(f"Failed to perform writeup: {e}")
-                return False
-            print("Done writeup")
-        else:
-            raise ValueError(f"Writeup format {writeup} not supported.")
-
-        print_time()
-        print(f"*Starting Review*")
-        ## REVIEW PAPER
-        if writeup == "latex":
-            try:
-                paper_text = load_paper(f"{folder_name}/{idea['Name']}.pdf")
-                review_client, review_client_model = clients["review"]
-                review = perform_review(
-                    paper_text,
-                    model=review_client_model,
-                    client=review_client,
-                    num_reflections=5,
-                    num_fs_examples=1,
-                    num_reviews_ensemble=5,
-                    temperature=0.1,
-                )
-                # Store the review in separate review.txt file
-                with open(osp.join(folder_name, "review.txt"), "w") as f:
-                    f.write(json.dumps(review, indent=4))
-            except Exception as e:
-                print(f"Failed to perform review: {e}")
-                return False
-
-        ## IMPROVE WRITEUP
-        if writeup == "latex" and improvement:
-            print_time()
-            print(f"*Starting Improvement*")
-            try:
-                perform_improvement(review, coder)
-                generate_latex(
-                    coder, folder_name, f"{folder_name}/{idea['Name']}_improved.pdf"
-                )
-                paper_text = load_paper(f"{folder_name}/{idea['Name']}_improved.pdf")
-                review_client, review_client_model = clients["review"]
-                review = perform_review(
-                    paper_text,
-                    model=review_client_model,
-                    client=review_client,
-                    num_reflections=5,
-                    num_fs_examples=1,
-                    num_reviews_ensemble=5,
-                    temperature=0.1,
-                )
-                # Store the review in separate review.txt file
-                with open(osp.join(folder_name, "review_improved.txt"), "w") as f:
-                    f.write(json.dumps(review))
-            except Exception as e:
-                print(f"Failed to perform improvement: {e}")
-                return False
-        return True
-    except Exception as e:
-        print(f"Failed to evaluate idea {idea_name}: {str(e)}")
-        return False
-    finally:
-        print("FINISHED IDEA")
-        if log_file:
-            sys.stdout = original_stdout
-            sys.stderr = original_stderr
-            log.close()
-
-
-if __name__ == "__main__":
-    args = parse_arguments()
-
-    # Check available GPUs and adjust parallel processes if necessary
-    available_gpus = get_available_gpus(args.gpus)
-    if args.parallel > len(available_gpus):
-        print(
-            f"Warning: Requested {args.parallel} parallel processes, but only {len(available_gpus)} GPUs available. Adjusting to {len(available_gpus)}."
-        )
-        args.parallel = len(available_gpus)
-
-    print(f"Using GPUs: {available_gpus}")
-
-    # Check LaTeX dependencies before proceeding
-    if args.writeup == "latex" and not check_latex_dependencies():
-        sys.exit(1)
-
-    # Determine models to use for each phase
-    models = {
-        "idea": args.idea_model or args.model,
+def resolve_models(args):
+    return {
+        "idea":       args.idea_model       or args.model,
         "experiment": args.experiment_model or args.model,
-        "writeup": args.writeup_model or args.model,
-        "review": args.review_model,
-        "fast": args.fast_model or args.experiment_model or args.model,
-        "fix": args.fix_model or args.experiment_model or args.model,
-        "architect": args.architect_model or args.experiment_model or args.model,
+        "writeup":    args.writeup_model    or args.model,
+        "review":     args.review_model,
+        "fast":       args.fast_model       or args.experiment_model or args.model,
+        "fix":        args.fix_model        or args.experiment_model or args.model,
+        "architect":  args.architect_model  or args.experiment_model or args.model,
     }
 
-    # Create clients for each phase
-    clients = {
-        "idea": create_client(models["idea"]),
-        "experiment": create_client(models["experiment"]),
-        "writeup": create_client(models["writeup"]),
-        "review": create_client(models["review"]),
-        "fast": create_client(models["fast"]),
-        "fix": create_client(models["fix"]),
-        "architect": create_client(models["architect"]),
-    }
+
+def print_next_command(phase, args, idea_idx=None):
+    idx = PHASES.index(phase)
+    if idx + 1 >= len(PHASES):
+        print("\n  All phases complete.")
+        return
+    nxt = PHASES[idx + 1]
+    needs_idx = nxt in ("experiment", "writeup", "review")
+    idx_flag = f" --idea-idx {idea_idx}" if needs_idx and idea_idx is not None else ""
+    print(f"\n  Next phase: re-run container with --phase {nxt}{idx_flag}")
+
+
+# ── Phase: ideate ────────────────────────────────────────────────────────────
+
+def run_ideate(args, models, run_dir):
+    state = load_state(run_dir)
+    if is_phase_done(state, "ideate") and not args.force:
+        print("Phase 'ideate' already complete. Use --force to redo.")
+        print_next_command("ideate", args)
+        sys.exit(0)
 
     base_dir = osp.join("templates", args.experiment)
-    results_dir = osp.join("results", args.experiment)
+    client, client_model = create_client(models["idea"])
 
-    idea_client, idea_client_model = clients["idea"]
-    ideas = generate_ideas(
-        base_dir,
-        client=idea_client,
-        model=idea_client_model,
-        skip_generation=args.skip_idea_generation,
-        max_num_generations=args.num_ideas,
-        num_reflections=NUM_REFLECTIONS,
-    )
-    if not args.skip_novelty_check:
+    with open_phase_log(run_dir, "ideate") as log:
+        log_phase_header(log, "ideate", models["idea"])
+        print_time()
+        print(f"*ideate* model={models['idea']} endpoint={os.environ.get('OPENAI_BASE_URL','')}")
+
+        ideas = generate_ideas(
+            base_dir,
+            client=client,
+            model=client_model,
+            skip_generation=args.skip_idea_generation,
+            max_num_generations=args.num_ideas,
+            num_reflections=NUM_REFLECTIONS,
+        )
+
+        out = ideas_path(run_dir)
+        with open(out, "w") as f:
+            json.dump(ideas, f, indent=4)
+
+        log_phase_footer(log, [out])
+
+    print(f"\n  Written: {out}  ({len(ideas)} ideas)")
+    mark_phase_done(state, "ideate", models["idea"])
+    save_state(run_dir, state)
+    print_next_command("ideate", args)
+    sys.exit(0)
+
+
+# ── Phase: novelty ───────────────────────────────────────────────────────────
+
+def run_novelty(args, models, run_dir):
+    state = load_state(run_dir)
+    if is_phase_done(state, "novelty") and not args.force:
+        print("Phase 'novelty' already complete. Use --force to redo.")
+        print_next_command("novelty", args)
+        sys.exit(0)
+
+    ip = ideas_path(run_dir)
+    require_file(ip, "ideas.json (run --phase ideate first)")
+    with open(ip) as f:
+        ideas = json.load(f)
+
+    base_dir = osp.join("templates", args.experiment)
+    client, client_model = create_client(models["idea"])
+
+    with open_phase_log(run_dir, "novelty") as log:
+        log_phase_header(log, "novelty", models["idea"])
+        print_time()
+        print(f"*novelty* model={models['idea']} endpoint={os.environ.get('OPENAI_BASE_URL','')}")
+
         ideas = check_idea_novelty(
             ideas,
             base_dir=base_dir,
-            client=idea_client,
-            model=idea_client_model,
+            client=client,
+            model=client_model,
             engine=args.engine,
         )
 
-    with open(osp.join(base_dir, "ideas.json"), "w") as f:
-        json.dump(ideas, f, indent=4)
+        with open(ip, "w") as f:
+            json.dump(ideas, f, indent=4)
 
-    novel_ideas = [idea for idea in ideas if idea["novel"]]
-    # novel_ideas = list(reversed(novel_ideas))
+        log_phase_footer(log, [ip])
 
-    if args.parallel > 0:
-        print(f"Running {args.parallel} parallel processes")
-        queue = multiprocessing.Queue()
-        for idea in novel_ideas:
-            queue.put(idea)
+    novel = [i for i in ideas if i.get("novel")]
+    print(f"\n  Updated: {ip}  ({len(novel)}/{len(ideas)} novel)")
+    mark_phase_done(state, "novelty", models["idea"])
+    save_state(run_dir, state)
+    print_next_command("novelty", args)
+    sys.exit(0)
 
-        processes = []
-        for i in range(args.parallel):
-            gpu_id = available_gpus[i % len(available_gpus)]
-            p = multiprocessing.Process(
-                target=worker,
-                args=(
-                    queue,
-                    base_dir,
-                    results_dir,
-                    models,
-                    args.writeup,
-                    args.improvement,
-                    gpu_id,
-                    args.engine,
-                ),
-            )
-            p.start()
-            time.sleep(150)
-            processes.append(p)
 
-        # Signal workers to exit
-        for _ in range(args.parallel):
-            queue.put(None)
+# ── Phase: experiment ────────────────────────────────────────────────────────
 
-        for p in processes:
-            p.join()
+def run_experiment(args, models, run_dir):
+    if args.idea_idx is None:
+        print("ERROR: --idea-idx is required for the experiment phase.", file=sys.stderr)
+        sys.exit(1)
 
-        print("All parallel processes completed.")
+    state = load_state(run_dir)
+    idx = args.idea_idx
+
+    if is_phase_done(state, "experiment", idx) and not args.force:
+        print(f"Phase 'experiment' for idea {idx} already complete. Use --force to redo.")
+        print_next_command("experiment", args, idx)
+        sys.exit(0)
+
+    ip = ideas_path(run_dir)
+    require_file(ip, "ideas.json (run ideate + novelty first)")
+    with open(ip) as f:
+        ideas = json.load(f)
+
+    if idx >= len(ideas):
+        print(f"ERROR: --idea-idx {idx} out of range (only {len(ideas)} ideas).", file=sys.stderr)
+        sys.exit(1)
+
+    idea = ideas[idx]
+    base_dir = osp.join("templates", args.experiment)
+    folder = idea_folder(run_dir, idx, idea)
+
+    # Set up idea folder idempotently
+    if not osp.exists(folder):
+        shutil.copytree(base_dir, folder, dirs_exist_ok=True)
+        with open(osp.join(base_dir, "run_0", "final_info.json")) as f:
+            baseline = json.load(f)
+        if isinstance(baseline, dict):
+            baseline = {k: v["means"] for k, v in baseline.items()}
+        with open(osp.join(folder, "notes.txt"), "w") as f:
+            f.write(f"# Title: {idea['Title']}\n")
+            f.write(f"# Experiment description: {idea['Experiment']}\n")
+            f.write(f"## Run 0: Baseline\n")
+            f.write(f"Results: {baseline}\n")
+            f.write(f"Description: Baseline results.\n")
     else:
-        for idea in novel_ideas:
-            print(f"Processing idea: {idea['Name']}")
-            try:
-                success = do_idea(
-                    base_dir,
-                    results_dir,
-                    idea,
-                    models,
-                    args.writeup,
-                    args.improvement,
-                    engine=args.engine,
-                )
-                print(f"Completed idea: {idea['Name']}, Success: {success}")
-            except Exception as e:
-                print(f"Failed to evaluate idea {idea['Name']}: {str(e)}")
-                import traceback
-                print(traceback.format_exc())
-    print("All ideas evaluated.")
+        with open(osp.join(base_dir, "run_0", "final_info.json")) as f:
+            baseline = json.load(f)
+        if isinstance(baseline, dict):
+            baseline = {k: v["means"] for k, v in baseline.items()}
+
+    exp_file = osp.join(folder, "experiment.py")
+    vis_file = osp.join(folder, "plot.py")
+    notes    = osp.join(folder, "notes.txt")
+    io = InputOutput(yes=True, chat_history_file=osp.join(folder, "aider.txt"))
+
+    coders = {
+        role: make_coder(models[role], [exp_file, vis_file, notes], io)
+        for role in ("experiment", "fast", "fix", "architect")
+    }
+
+    with open_phase_log(run_dir, "experiment") as log:
+        log_phase_header(log, "experiment", models["experiment"], idx)
+        print_time()
+        print(f"*experiment* idea={idx} ({idea['Name']}) model={models['experiment']} endpoint={os.environ.get('OPENAI_BASE_URL','')}")
+        print(f"  folder: {folder}")
+
+        success, stats = perform_experiments(idea, folder, coders, baseline)
+        log.write(f"stats: {json.dumps(stats)}\n")
+        if not success:
+            log.write("FAILED\n")
+            print(f"ERROR: experiments failed for idea {idx}.", file=sys.stderr)
+            sys.exit(1)
+
+        log_phase_footer(log, [folder])
+
+    print(f"\n  Experiment complete: {folder}")
+    mark_phase_done(state, "experiment", models["experiment"], idx)
+    state["phase_meta"][_phase_key("experiment", idx)]["experiment_stats"] = stats
+    save_state(run_dir, state)
+    print_next_command("experiment", args, idx)
+    sys.exit(0)
+
+
+# ── Phase: writeup ───────────────────────────────────────────────────────────
+
+def run_writeup(args, models, run_dir):
+    if args.idea_idx is None:
+        print("ERROR: --idea-idx is required for the writeup phase.", file=sys.stderr)
+        sys.exit(1)
+
+    if args.writeup == "latex" and not check_latex_dependencies():
+        sys.exit(1)
+
+    state = load_state(run_dir)
+    idx = args.idea_idx
+
+    if is_phase_done(state, "writeup", idx) and not args.force:
+        print(f"Phase 'writeup' for idea {idx} already complete. Use --force to redo.")
+        print_next_command("writeup", args, idx)
+        sys.exit(0)
+
+    ip = ideas_path(run_dir)
+    require_file(ip, "ideas.json (run ideate + novelty first)")
+    with open(ip) as f:
+        ideas = json.load(f)
+
+    idea = ideas[idx]
+    folder = idea_folder(run_dir, idx, idea)
+    require_file(folder, f"idea folder (run --phase experiment --idea-idx {idx} first)")
+
+    exp_file     = osp.join(folder, "experiment.py")
+    writeup_file = osp.join(folder, "latex", "template.tex")
+    notes        = osp.join(folder, "notes.txt")
+    io = InputOutput(yes=True, chat_history_file=osp.join(folder, "aider.txt"))
+    coder = make_coder(models["writeup"], [exp_file, writeup_file, notes], io)
+    client, client_model = create_client(models["writeup"])
+
+    with open_phase_log(run_dir, "writeup") as log:
+        log_phase_header(log, "writeup", models["writeup"], idx)
+        print_time()
+        print(f"*writeup* idea={idx} ({idea['Name']}) model={models['writeup']} endpoint={os.environ.get('OPENAI_BASE_URL','')}")
+
+        perform_writeup(idea, folder, coder, client, client_model, engine=args.engine)
+
+        pdf = osp.join(folder, f"{idea['Name']}.pdf")
+        log_phase_footer(log, [pdf])
+
+    print(f"\n  Writeup complete: {folder}")
+    mark_phase_done(state, "writeup", models["writeup"], idx)
+    save_state(run_dir, state)
+    print_next_command("writeup", args, idx)
+    sys.exit(0)
+
+
+# ── Phase: review ────────────────────────────────────────────────────────────
+
+def run_review(args, models, run_dir):
+    if args.idea_idx is None:
+        print("ERROR: --idea-idx is required for the review phase.", file=sys.stderr)
+        sys.exit(1)
+
+    state = load_state(run_dir)
+    idx = args.idea_idx
+
+    if is_phase_done(state, "review", idx) and not args.force:
+        print(f"Phase 'review' for idea {idx} already complete. Use --force to redo.")
+        print_next_command("review", args, idx)
+        sys.exit(0)
+
+    ip = ideas_path(run_dir)
+    require_file(ip, "ideas.json")
+    with open(ip) as f:
+        ideas = json.load(f)
+
+    idea = ideas[idx]
+    folder = idea_folder(run_dir, idx, idea)
+    pdf = osp.join(folder, f"{idea['Name']}.pdf")
+    require_file(pdf, f"paper PDF (run --phase writeup --idea-idx {idx} first)")
+
+    client, client_model = create_client(models["review"])
+
+    with open_phase_log(run_dir, "review") as log:
+        log_phase_header(log, "review", models["review"], idx)
+        print_time()
+        print(f"*review* idea={idx} ({idea['Name']}) model={models['review']} endpoint={os.environ.get('OPENAI_BASE_URL','')}")
+
+        paper_text = load_paper(pdf)
+        review = perform_review(
+            paper_text,
+            model=client_model,
+            client=client,
+            num_reflections=5,
+            num_fs_examples=1,
+            num_reviews_ensemble=5,
+            temperature=0.1,
+        )
+
+        out = osp.join(folder, "review.json")
+        with open(out, "w") as f:
+            json.dump(review, f, indent=4)
+
+        artifacts = [out]
+
+        if args.improvement:
+            exp_file     = osp.join(folder, "experiment.py")
+            writeup_file = osp.join(folder, "latex", "template.tex")
+            notes        = osp.join(folder, "notes.txt")
+            io = InputOutput(yes=True, chat_history_file=osp.join(folder, "aider.txt"))
+            coder = make_coder(models["writeup"], [exp_file, writeup_file, notes], io)
+            perform_improvement(review, coder)
+            improved_pdf = osp.join(folder, f"{idea['Name']}_improved.pdf")
+            generate_latex(coder, folder, improved_pdf)
+            paper_text2 = load_paper(improved_pdf)
+            review2 = perform_review(
+                paper_text2,
+                model=client_model,
+                client=client,
+                num_reflections=5,
+                num_fs_examples=1,
+                num_reviews_ensemble=5,
+                temperature=0.1,
+            )
+            out2 = osp.join(folder, "review_improved.json")
+            with open(out2, "w") as f:
+                json.dump(review2, f, indent=4)
+            artifacts += [improved_pdf, out2]
+            print(f"  Improved review: {out2}")
+
+        log_phase_footer(log, artifacts)
+
+    print(f"\n  Review written: {out}")
+    mark_phase_done(state, "review", models["review"], idx)
+    save_state(run_dir, state)
+    print_next_command("review", args, idx)
+    sys.exit(0)
+
+
+# ── Entry point ──────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    args = parse_arguments()
+    models = resolve_models(args)
+    run_dir = args.run_dir
+    os.makedirs(run_dir, exist_ok=True)
+
+    dispatch = {
+        "ideate":     run_ideate,
+        "novelty":    run_novelty,
+        "experiment": run_experiment,
+        "writeup":    run_writeup,
+        "review":     run_review,
+    }
+    dispatch[args.phase](args, models, run_dir)
