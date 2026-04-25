@@ -234,16 +234,62 @@ This section provides instructions for setting up each of the three templates us
 
 ## Run AI Scientist Paper Generation Experiments
 
-**Note:** Please ensure the setup steps above are completed before running these experiments.
+> **Recommended path: run as a phased Docker tool** (see [Containerization](#containerization) below).  
+> Each phase is a separate `docker run` invocation. The container exits cleanly between phases — no interactive prompts, no persistent process.
+
+The pipeline has five phases, run in order:
+
+| Phase | What it does | Required flags |
+|-------|-------------|----------------|
+| `ideate` | Generate candidate ideas → `ideas.json` | `--experiment` |
+| `novelty` | Filter ideas against literature | `--experiment` |
+| `experiment` | Run Aider coding loop for one idea | `--experiment --idea-idx N` |
+| `writeup` | Generate LaTeX paper | `--experiment --idea-idx N` |
+| `review` | LLM peer review → `review.json` | `--idea-idx N` |
+
+**State lives entirely in `--run-dir`.** Bind-mount that directory as a Docker volume and re-run the container for each phase. `run_state.json` inside it tracks what has completed. Use `--force` to redo a phase.
+
+### Local (non-Docker) usage
 
 ```bash
 conda activate ai_scientist
-# Run the paper generation.
-python launch_scientist.py --model "gpt-4o-2024-05-13" --experiment nanoGPT_lite --num-ideas 2
-python launch_scientist.py --model "claude-3-5-sonnet-20241022" --experiment nanoGPT_lite --num-ideas 2
+
+python launch_scientist.py \
+  --phase ideate \
+  --run-dir ./runs/my-experiment \
+  --experiment nanoGPT \
+  --model "claude-3-5-sonnet-20241022" \
+  --num-ideas 10
+
+python launch_scientist.py \
+  --phase novelty \
+  --run-dir ./runs/my-experiment \
+  --experiment nanoGPT \
+  --model "claude-3-5-sonnet-20241022"
+
+# Repeat experiment/writeup/review for each idea index (0, 1, 2 …)
+python launch_scientist.py \
+  --phase experiment \
+  --run-dir ./runs/my-experiment \
+  --experiment nanoGPT \
+  --idea-idx 0 \
+  --model "claude-3-5-sonnet-20241022"
+
+python launch_scientist.py \
+  --phase writeup \
+  --run-dir ./runs/my-experiment \
+  --experiment nanoGPT \
+  --idea-idx 0 \
+  --model "claude-3-5-sonnet-20241022"
+
+python launch_scientist.py \
+  --phase review \
+  --run-dir ./runs/my-experiment \
+  --idea-idx 0 \
+  --review-model "gpt-4o-2024-05-13"
 ```
 
-If you have more than one GPU, use the `--parallel` option to parallelize ideas across multiple GPUs.
+Each phase prints the exact command for the next phase on exit.
 
 ## Getting an LLM-Generated Paper Review
 
@@ -369,24 +415,80 @@ We use the Semantic Scholar API to check ideas for novelty and collect citations
 
 ## Containerization
 
-We include a [community-contributed](https://github.com/SakanaAI/AI-Scientist/pull/21) Docker image that may assist with your containerization efforts in `experimental/Dockerfile`.
+The `Dockerfile` at the repo root builds a self-contained scientist image with Python 3.11, texlive-full, and Aider pre-installed. The container runs one phase and exits — the operator re-runs it for the next phase. No TTY or interactive session is needed.
 
-You can use this image like this:
+### Quick start
 
-```bash
-# Endpoint Script
-docker run -e OPENAI_API_KEY=$OPENAI_API_KEY -v `pwd`/templates:/app/AI-Scientist/templates <AI_SCIENTIST_IMAGE> \
-  --model gpt-4o-2024-05-13 \
-  --experiment 2d_diffusion \
-  --num-ideas 2
-```
+**1. Build the image**
 
 ```bash
-# Interactive
-docker run -it -e OPENAI_API_KEY=$OPENAI_API_KEY \
-  --entrypoint /bin/bash \
-  <AI_SCIENTIST_IMAGE>
+docker build -t ai-scientist:latest .
 ```
+
+Or use `Swap_Bots.bat` (Windows) to interactively assign models to roles, set the run directory and endpoint, build the image, and get the complete `docker run` command printed at the end.
+
+**2. Create the shared network** (one-time, idempotent)
+
+```bash
+docker network create aiscientist
+# Connect your Ollama container if using a local model:
+docker network connect aiscientist <ollama-container-name>
+```
+
+**3. Run each phase**
+
+```bash
+# Phase 1 — ideate
+docker run --rm --gpus all \
+  --network aiscientist \
+  -v "C:/runs/my-experiment:/runs" \
+  -e OPENAI_BASE_URL=http://ollama:11434/v1 \
+  -e OPENAI_API_KEY=dummy \
+  -e OLLAMA_HOST=http://ollama:11434 \
+  ai-scientist:latest \
+  --phase ideate \
+  --run-dir /runs \
+  --experiment nanoGPT \
+  --model ollama/qwen3:8b-dense \
+  --num-ideas 10
+
+# Phase 2 — novelty (same flags, different --phase)
+docker run --rm --gpus all \
+  --network aiscientist \
+  -v "C:/runs/my-experiment:/runs" \
+  -e OPENAI_BASE_URL=http://ollama:11434/v1 \
+  -e OPENAI_API_KEY=dummy \
+  -e OLLAMA_HOST=http://ollama:11434 \
+  ai-scientist:latest \
+  --phase novelty \
+  --run-dir /runs \
+  --experiment nanoGPT \
+  --model ollama/qwen3:8b-dense
+
+# Phase 3 — experiment (add --idea-idx)
+docker run --rm --gpus all \
+  --network aiscientist \
+  -v "C:/runs/my-experiment:/runs" \
+  -e OPENAI_BASE_URL=http://ollama:11434/v1 \
+  -e OPENAI_API_KEY=dummy \
+  -e OLLAMA_HOST=http://ollama:11434 \
+  ai-scientist:latest \
+  --phase experiment \
+  --run-dir /runs \
+  --experiment nanoGPT \
+  --idea-idx 0 \
+  --model ollama/qwen3:8b-dense
+
+# Phases 4 & 5 follow the same pattern with --phase writeup / --phase review
+```
+
+### Key behaviour
+
+- **`run_state.json`** inside `--run-dir` tracks which phases completed. Re-running a completed phase skips it; use `--force` to redo.
+- **`logs/phase_N_name.log`** inside `--run-dir` records model, endpoint, timestamps, and artifact paths for each phase.
+- **Swap the model between phases** by changing `OPENAI_BASE_URL` or `--model` on the next `docker run`. The new endpoint is logged in the phase log.
+- **Experiment ceiling**: if Aider exhausts its fix attempts, the container exits non-zero with a clear message: re-run the experiment phase with `--force` and a stronger `--experiment-model`.
+- **API models** (OpenAI, Anthropic, etc.): omit `OPENAI_BASE_URL` / `OLLAMA_HOST`; pass the real `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` instead.
 
 ## ⚖️ License & Responsible Use
 
